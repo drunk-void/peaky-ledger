@@ -3,53 +3,55 @@
 import React, { useEffect, useState } from 'react'
 import { DateRangeFilter } from '@/components/layout/DateRangeFilter'
 import { QuickSyncButton } from '@/components/layout/QuickSyncButton'
-import { Card } from '@/components/ui/Card'
 import { useJournalStore } from '@/store/useJournalStore'
 import { getTrades, getAccounts } from '@/utils/supabase/queries'
-import { calculateMetrics } from '@/utils/metrics'
-import { Trade, Account } from '@/types/journal'
+import { calculateMetrics, TradingMetrics } from '@/utils/metrics'
+import { Trade, Account, Profile } from '@/types/journal'
 import { useCurrency } from '@/utils/useCurrency'
 import { formatCurrency } from '@/utils/currency'
-import { 
-  TrendingUp, 
-  Percent, 
-  ArrowUpRight, 
-  ArrowDownRight,
-  DollarSign, 
-  Activity, 
-  Sparkles,
-  ExternalLink,
-  Wallet
-} from 'lucide-react'
-import { Badge } from '@/components/ui/Badge'
-import {
-  BarChart,
-  Bar,
-  XAxis,
-  YAxis,
-  CartesianGrid,
-  Tooltip,
-  ResponsiveContainer,
-  Cell
-} from 'recharts'
+import { createClient } from '@/utils/supabase/client'
+import { Plus, BookOpen, Calendar as CalendarIcon, Briefcase } from 'lucide-react'
+
+// New Dashboard Components
+import { TraderSummary } from '@/components/dashboard/TraderSummary'
+import { ActiveAccounts } from '@/components/dashboard/ActiveAccounts'
+import { RiskOverview } from '@/components/dashboard/RiskOverview'
+import { ExecutionStats } from '@/components/dashboard/ExecutionStats'
+import { TradingWeekPerformance } from '@/components/dashboard/TradingWeekPerformance'
 import { EquityCurveChart } from '@/components/ui/EquityCurveChart'
+import { SessionWinRates } from '@/components/dashboard/SessionWinRates'
+import { BehavioralBias } from '@/components/dashboard/BehavioralBias'
+import { InstrumentAnalytics } from '@/components/dashboard/InstrumentAnalytics'
+import { RecentTradingActivity } from '@/components/dashboard/RecentTradingActivity'
+import { Card } from '@/components/ui/Card'
 
 export default function DashboardPage() {
   const { dateRange, selectedAccountId } = useJournalStore()
+  const [profile, setProfile] = useState<Profile | null>(null)
   const [closedTrades, setClosedTrades] = useState<Trade[]>([])
-  const [openPositions, setOpenPositions] = useState<Trade[]>([])
+  const [allTrades, setAllTrades] = useState<Trade[]>([])
   const [accounts, setAccounts] = useState<Account[]>([])
   const [loading, setLoading] = useState(true)
   const [refreshKey, setRefreshKey] = useState(0)
+  
+  const { preferredCurrency, rates } = useCurrency()
 
   useEffect(() => {
     const fetchDashboardData = async () => {
       setLoading(true)
       try {
+        const supabase = createClient()
+        const { data: { user } } = await supabase.auth.getUser()
+        
+        if (user) {
+          const { data } = await supabase.from('profiles').select('*').eq('id', user.id).single()
+          if (data) setProfile(data)
+        }
+
         const activeAccounts = await getAccounts()
         setAccounts(activeAccounts)
 
-        // Query closed trades in the date range
+        // Query closed trades in the date range (for performance metrics)
         const closedTradesPromise = getTrades({
           accountId: selectedAccountId,
           fromDate: dateRange.from,
@@ -57,19 +59,20 @@ export default function DashboardPage() {
           status: 'CLOSED',
         })
 
-        // Query all open positions (no date range constraint)
-        const openPositionsPromise = getTrades({
+        // Query all trades (for history/behavior, we can use the same date range)
+        const allTradesPromise = getTrades({
           accountId: selectedAccountId,
-          status: 'OPEN',
+          fromDate: dateRange.from,
+          toDate: dateRange.to,
         })
 
-        const [fetchedClosed, fetchedOpen] = await Promise.all([
+        const [fetchedClosed, fetchedAll] = await Promise.all([
           closedTradesPromise,
-          openPositionsPromise
+          allTradesPromise
         ])
 
         setClosedTrades(fetchedClosed)
-        setOpenPositions(fetchedOpen)
+        setAllTrades(fetchedAll)
       } catch (err) {
         console.error(err)
       } finally {
@@ -79,8 +82,6 @@ export default function DashboardPage() {
 
     fetchDashboardData()
   }, [dateRange, selectedAccountId, refreshKey])
-
-  const { preferredCurrency, currencySymbol, rates } = useCurrency()
 
   // Get active account starting balance
   let startingBalanceRaw = 0
@@ -100,7 +101,7 @@ export default function DashboardPage() {
   const startingBalanceRate = (selectedAccountId && selectedAccountId !== 'all') && rates[startingBalanceCurrency.toUpperCase()] !== undefined ? rates[startingBalanceCurrency.toUpperCase()] : 1
   const startingBalance = (selectedAccountId && selectedAccountId !== 'all') ? startingBalanceRaw * startingBalanceRate : startingBalanceRaw
 
-  // Convert closed trades to preferred currency before calculating metrics
+  // Convert closed trades to preferred currency before calculating overall metrics
   const convertedClosedTrades = closedTrades.map((t) => {
     const rate = rates[(t.currency || 'INR').toUpperCase()] !== undefined ? rates[(t.currency || 'INR').toUpperCase()] : 1
     return {
@@ -113,294 +114,167 @@ export default function DashboardPage() {
     }
   })
 
-  // Convert open positions to preferred currency
-  const convertedOpenPositions = openPositions.map((t) => {
-    const rate = rates[(t.currency || 'INR').toUpperCase()] !== undefined ? rates[(t.currency || 'INR').toUpperCase()] : 1
-    return {
-      ...t,
-      entry_price: t.entry_price * rate,
-      exit_price: null,
-      gross_pnl: null,
-      fees: t.fees * rate,
-      net_pnl: null,
-    }
+  const overallMetrics = calculateMetrics(convertedClosedTrades, startingBalance)
+
+  // Calculate metrics per account for ActiveAccounts
+  const metricsMap: Record<string, TradingMetrics> = {}
+  accounts.forEach(acc => {
+    const accTrades = convertedClosedTrades.filter(t => t.account_id === acc.id)
+    const accRate = rates[acc.currency.toUpperCase()] || 1
+    metricsMap[acc.id] = calculateMetrics(accTrades, Number(acc.starting_balance) * accRate)
   })
 
-  const metrics = calculateMetrics(convertedClosedTrades, startingBalance)
-
-  const currentBalance = startingBalance + metrics.netPnL
-
-  const stats = [
-    { 
-      name: 'Current Balance', 
-      value: formatCurrency(currentBalance, preferredCurrency), 
-      change: `Starting: ${formatCurrency(startingBalance, preferredCurrency)}`, 
-      isPositive: currentBalance >= startingBalance, 
-      icon: Wallet 
-    },
-    { 
-      name: 'Net P&L', 
-      value: formatCurrency(metrics.netPnL, preferredCurrency), 
-      change: `Gross: ${formatCurrency(metrics.grossPnL, preferredCurrency)}`, 
-      isPositive: metrics.netPnL >= 0, 
-      icon: DollarSign 
-    },
-    { 
-      name: 'Win Rate', 
-      value: `${metrics.winRate.toFixed(1)}%`, 
-      change: `${metrics.winningTrades} W - ${metrics.losingTrades} L`, 
-      isPositive: metrics.winRate >= 50, 
-      icon: Percent 
-    },
-    { 
-      name: 'Profit Factor', 
-      value: metrics.profitFactor === 999 ? '∞' : metrics.profitFactor.toFixed(2), 
-      change: `Expectancy: ${formatCurrency(metrics.expectancy, preferredCurrency)}`, 
-      isPositive: metrics.profitFactor >= 1.5, 
-      icon: TrendingUp 
-    },
-    { 
-      name: 'Total Trades', 
-      value: metrics.totalTrades.toString(), 
-      change: `Fees paid: ${formatCurrency(metrics.fees, preferredCurrency)}`, 
-      isPositive: true, 
-      icon: Activity 
-    },
-  ]
-
+  // Calculate Portfolio Allocation
+  const primeCapital = startingBalance + overallMetrics.netPnL
+  // Free Allocation/Max Allocation logic (not defined in schema, mock based on capital for prop-firm feel)
+  const maxAllocation = startingBalance > 0 ? startingBalance * 1.5 : 100000 // Just a placeholder formula
+  
   if (loading) {
-    return <div style={{ textAlign: 'center', padding: '48px 0' }}>Loading dashboard performance data...</div>
+    return <div style={{ textAlign: 'center', padding: '48px 0', color: 'var(--text-muted)' }}>Loading Trade Desk...</div>
   }
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '32px' }} className="animate-fade-in">
-      {/* Title & Filter Bar */}
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+      
+      {/* Top Header - Trade Desk */}
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start' }}>
         <div>
-          <h1 style={{ fontSize: '28px', fontWeight: 700, letterSpacing: '-0.025em' }}>Dashboard</h1>
-          <p style={{ fontSize: '14px', color: 'var(--text-secondary)', marginTop: '4px' }}>
-            Performance insight based on {metrics.totalTrades} trades
+          <span style={{ fontSize: '13px', color: 'var(--text-secondary)', fontWeight: 500 }}>Welcome back,</span>
+          <h1 style={{ fontSize: '28px', fontWeight: 700, letterSpacing: '-0.025em', color: 'var(--text-primary)', marginTop: '2px' }}>Trade Desk</h1>
+          <p style={{ fontSize: '14px', color: 'var(--text-muted)', marginTop: '4px' }}>
+            Accounts, rewards, risk, and execution in one view.
           </p>
         </div>
+        
         <div style={{ display: 'flex', gap: '16px', alignItems: 'center' }}>
+          {/* Quick Actions */}
+          <div style={{ display: 'flex', gap: '8px', marginRight: '16px', borderRight: '1px solid var(--border-color)', paddingRight: '16px' }}>
+            <a href="/trades?new=true" className="btn btn-primary" style={{ height: '36px', padding: '0 12px' }}>
+              <Plus size={16} /> <span style={{ display: 'none' }}>Add Trade</span>
+            </a>
+            <a href="/calendar" className="btn btn-secondary" style={{ height: '36px', width: '36px', padding: '0' }}>
+              <CalendarIcon size={16} />
+            </a>
+            <a href="/diary" className="btn btn-secondary" style={{ height: '36px', width: '36px', padding: '0' }}>
+              <BookOpen size={16} />
+            </a>
+            <a href="/playbook" className="btn btn-secondary" style={{ height: '36px', width: '36px', padding: '0' }}>
+              <Briefcase size={16} />
+            </a>
+          </div>
+
           <QuickSyncButton onSyncComplete={() => setRefreshKey(prev => prev + 1)} />
           <DateRangeFilter />
         </div>
       </div>
 
-      {/* Stats Grid */}
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', gap: '24px' }}>
-        {stats.map((stat, i) => {
-          const Icon = stat.icon
-          return (
-            <Card 
-              key={i} 
-              hoverable 
-              className="glow-hover" 
-              style={{ 
-                position: 'relative', 
-                overflow: 'hidden',
-                borderLeft: (stat.name === 'Net P&L' || stat.name === 'Current Balance')
-                  ? `4px solid ${stat.isPositive ? 'var(--success)' : 'var(--danger)'}` 
-                  : undefined
-              }}
-            >
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start' }}>
-                <span style={{ fontSize: '14px', fontWeight: 600, color: 'var(--text-secondary)' }}>
-                  {stat.name}
-                </span>
-                <div
-                  style={{
-                    backgroundColor: 'rgba(37, 99, 235, 0.1)',
-                    color: 'var(--primary)',
-                    width: '36px',
-                    height: '36px',
-                    borderRadius: '8px',
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                  }}
-                >
-                  <Icon size={20} />
-                </div>
+      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '24px' }}>
+        <TraderSummary profile={profile} metrics={overallMetrics} />
+        
+        {/* Portfolio Allocation Card */}
+        <Card style={{ padding: '24px', display: 'flex', flexDirection: 'column', justifyContent: 'center' }}>
+          <h3 style={{ fontSize: '16px', fontWeight: 600, marginBottom: '24px' }}>Portfolio Allocation</h3>
+          
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
+            <div>
+              <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '6px', fontSize: '13px' }}>
+                <span style={{ color: 'var(--text-secondary)' }}>Prime Capital</span>
+                <span style={{ fontWeight: 600, color: 'var(--text-primary)' }}>{formatCurrency(primeCapital, preferredCurrency)} / {formatCurrency(maxAllocation, preferredCurrency)}</span>
               </div>
-              <div style={{ marginTop: '16px' }}>
-                <h3 className="font-mono" style={{ fontSize: '24px', fontWeight: 700, letterSpacing: '-0.025em', color: 'var(--text-primary)' }}>
-                  {stat.value}
-                </h3>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '6px', marginTop: '6px', fontSize: '13px' }}>
-                  <span style={{ color: stat.isPositive ? 'var(--success)' : 'var(--danger)', fontWeight: 600, display: 'flex', alignItems: 'center' }}>
-                    {stat.isPositive ? <ArrowUpRight size={14} style={{ marginRight: '2px' }} /> : <ArrowDownRight size={14} style={{ marginRight: '2px' }} />}
-                    {stat.change}
-                  </span>
-                </div>
+              <div style={{ width: '100%', height: '8px', backgroundColor: 'var(--bg-surface)', borderRadius: '4px', overflow: 'hidden' }}>
+                <div style={{ width: `${Math.min((primeCapital/maxAllocation)*100, 100) || 0}%`, height: '100%', backgroundColor: 'var(--primary)' }} />
               </div>
-            </Card>
-          )
-        })}
+            </div>
+            <div>
+              <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '6px', fontSize: '13px' }}>
+                <span style={{ color: 'var(--text-secondary)' }}>Free Allocation</span>
+                <span style={{ fontWeight: 600, color: 'var(--text-primary)' }}>{formatCurrency(Math.max(0, maxAllocation - primeCapital), preferredCurrency)}</span>
+              </div>
+              <div style={{ width: '100%', height: '8px', backgroundColor: 'var(--bg-surface)', borderRadius: '4px', overflow: 'hidden' }}>
+                <div style={{ width: '20%', height: '100%', backgroundColor: 'var(--text-muted)' }} />
+              </div>
+            </div>
+          </div>
+        </Card>
       </div>
 
-      {/* Charts Grid */}
-      <div style={{ display: 'grid', gridTemplateColumns: '2fr 1fr', gap: '24px', minHeight: '380px' }}>
+      {/* Active Accounts Section */}
+      <div>
+        <h2 style={{ fontSize: '20px', fontWeight: 600, marginBottom: '16px' }}>Active Accounts</h2>
+        <ActiveAccounts 
+          accounts={accounts} 
+          metricsMap={metricsMap} 
+          preferredCurrency={preferredCurrency} 
+          rates={rates} 
+          onAccountClick={(id) => {
+            // Ideally navigate or set global state
+            const store = useJournalStore.getState()
+            store.setSelectedAccountId(id)
+          }} 
+        />
+      </div>
+
+      <div style={{ display: 'grid', gridTemplateColumns: '2fr 1fr', gap: '24px' }}>
+        <ExecutionStats metrics={overallMetrics} trades={allTrades} preferredCurrency={preferredCurrency} />
+        <RiskOverview metrics={overallMetrics} preferredCurrency={preferredCurrency} />
+      </div>
+
+      <div style={{ display: 'grid', gridTemplateColumns: '2fr 1.5fr', gap: '24px' }}>
         {/* Equity Curve */}
         <Card style={{ display: 'flex', flexDirection: 'column', padding: '24px' }}>
-          <h3 style={{ fontSize: '16px', fontWeight: 600, marginBottom: '20px' }}>Equity Curve (Balance)</h3>
-          <div style={{ flex: 1, minHeight: '280px' }}>
+          <h3 style={{ fontSize: '16px', fontWeight: 600, marginBottom: '20px' }}>Equity Curve</h3>
+          <div style={{ flex: 1, minHeight: '300px' }}>
             <EquityCurveChart 
-              data={metrics.equityCurve.map(p => ({ time: p.date, value: p.balance }))} 
+              data={overallMetrics.equityCurve.map(p => ({ time: p.date, value: p.balance }))} 
             />
           </div>
         </Card>
 
-        {/* Daily P&L */}
-        <Card style={{ display: 'flex', flexDirection: 'column', padding: '24px' }}>
-          <h3 style={{ fontSize: '16px', fontWeight: 600, marginBottom: '20px' }}>Daily Net P&L</h3>
-          <div style={{ flex: 1, minHeight: '280px' }}>
-            {metrics.dailyPnL.length === 0 ? (
-              <div style={{ display: 'flex', height: '100%', alignItems: 'center', justifyContent: 'center', color: 'var(--text-muted)' }}>
-                No daily data available
-              </div>
-            ) : (
-              <ResponsiveContainer width="100%" height="100%">
-                <BarChart data={metrics.dailyPnL}>
-                  <CartesianGrid strokeDasharray="3 3" stroke="var(--border-color)" vertical={false} />
-                  <XAxis dataKey="date" stroke="var(--text-muted)" fontSize={10} tickLine={false} tickFormatter={(v) => v.slice(5)} tick={{ fontFamily: 'var(--font-mono)' }} />
-                  <YAxis stroke="var(--text-muted)" fontSize={11} tickLine={false} tick={{ fontFamily: 'var(--font-mono)' }} />
-                  <Tooltip 
-                    contentStyle={{ backgroundColor: 'var(--bg-surface)', borderColor: 'var(--border-color)', borderRadius: '8px', fontFamily: 'var(--font-mono)', fontSize: '12px' }}
-                  />
-                  <Bar dataKey="pnl">
-                    {metrics.dailyPnL.map((entry, index) => (
-                      <Cell 
-                        key={`cell-${index}`} 
-                        fill={entry.pnl >= 0 ? 'var(--success)' : 'var(--danger)'} 
-                        fillOpacity={0.8}
-                      />
-                    ))}
-                  </Bar>
-                </BarChart>
-              </ResponsiveContainer>
-            )}
+        <TradingWeekPerformance metrics={overallMetrics} preferredCurrency={preferredCurrency} />
+      </div>
+
+      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: '24px' }}>
+        <SessionWinRates trades={convertedClosedTrades} />
+        <BehavioralBias trades={convertedClosedTrades} />
+        
+        {/* Profitability Donut (simplified as stats since recharts donut can be verbose, but let's use a simple progress circle or stats) */}
+        <Card style={{ padding: '24px', display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', gap: '16px' }}>
+          <h3 style={{ fontSize: '16px', fontWeight: 600, alignSelf: 'flex-start' }}>Profitability</h3>
+          
+          <div style={{ 
+            width: '160px', height: '160px', borderRadius: '50%', 
+            background: `conic-gradient(var(--success) ${overallMetrics.winRate}%, var(--danger) 0)`,
+            display: 'flex', alignItems: 'center', justifyContent: 'center',
+            position: 'relative'
+          }}>
+            <div style={{ 
+              width: '130px', height: '130px', borderRadius: '50%', 
+              backgroundColor: 'var(--bg-surface)',
+              display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center'
+            }}>
+              <span className="font-mono" style={{ fontSize: '28px', fontWeight: 700 }}>{overallMetrics.winRate.toFixed(0)}%</span>
+              <span style={{ fontSize: '12px', color: 'var(--text-secondary)' }}>Win Rate</span>
+            </div>
+          </div>
+
+          <div style={{ display: 'flex', gap: '24px', width: '100%', justifyContent: 'center' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+              <div style={{ width: '10px', height: '10px', borderRadius: '50%', backgroundColor: 'var(--success)' }} />
+              <span style={{ fontSize: '13px' }}>{overallMetrics.winningTrades} Won</span>
+            </div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+              <div style={{ width: '10px', height: '10px', borderRadius: '50%', backgroundColor: 'var(--danger)' }} />
+              <span style={{ fontSize: '13px' }}>{overallMetrics.losingTrades} Lost</span>
+            </div>
           </div>
         </Card>
       </div>
 
-      {/* Active Open Positions */}
-      <Card style={{ padding: '24px', display: 'flex', flexDirection: 'column', gap: '20px' }}>
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-            <Activity size={18} style={{ color: 'var(--primary)' }} />
-            <h3 style={{ fontSize: '16px', fontWeight: 600 }}>Active Open Positions</h3>
-          </div>
-          <a
-            href="/trades?status=OPEN"
-            style={{
-              color: 'var(--primary)',
-              textDecoration: 'none',
-              fontWeight: 600,
-              fontSize: '13px',
-              display: 'inline-flex',
-              alignItems: 'center',
-              gap: '4px',
-              transition: 'color var(--transition-fast)'
-            }}
-          >
-            <span>Manage in Trade Log</span>
-            <ExternalLink size={14} />
-          </a>
-        </div>
+      <div style={{ display: 'grid', gridTemplateColumns: '1.2fr 2fr', gap: '24px' }}>
+        <InstrumentAnalytics trades={convertedClosedTrades} preferredCurrency={preferredCurrency} />
+        <RecentTradingActivity trades={allTrades} accounts={accounts} preferredCurrency={preferredCurrency} />
+      </div>
 
-        {convertedOpenPositions.length === 0 ? (
-          <div style={{ textAlign: 'center', padding: '32px 0', color: 'var(--text-muted)', fontSize: '14px' }}>
-            No active open positions. Create one in the Trade Log.
-          </div>
-        ) : (
-          <div style={{ overflowX: 'auto', margin: '0 -24px -24px' }}>
-            <table style={{ minWidth: '600px' }}>
-              <thead>
-                <tr>
-                  <th style={{ borderBottom: '1px solid var(--border-color)', padding: '12px 24px' }}>Symbol</th>
-                  <th style={{ borderBottom: '1px solid var(--border-color)', padding: '12px 24px' }}>Side</th>
-                  <th style={{ borderBottom: '1px solid var(--border-color)', padding: '12px 24px' }}>Qty</th>
-                  <th style={{ borderBottom: '1px solid var(--border-color)', padding: '12px 24px' }}>Entry Price</th>
-                  <th style={{ borderBottom: '1px solid var(--border-color)', padding: '12px 24px' }}>Est. Cost</th>
-                  <th style={{ borderBottom: '1px solid var(--border-color)', padding: '12px 24px' }}>Entry Date</th>
-                </tr>
-              </thead>
-              <tbody>
-                {convertedOpenPositions.map((pos) => {
-                  const estCost = pos.quantity * pos.entry_price
-                  return (
-                    <tr key={pos.id}>
-                      <td style={{ fontWeight: 600, color: 'var(--text-primary)', padding: '12px 24px' }}>
-                        {pos.display_symbol || pos.symbol}
-                        <div style={{ display: 'inline-block', marginLeft: '8px' }}>
-                          <Badge variant="secondary" style={{ fontSize: '10px' }}>{pos.asset_class}</Badge>
-                        </div>
-                      </td>
-                      <td style={{ padding: '12px 24px' }}>
-                        <Badge variant={pos.side === 'LONG' ? 'success' : 'danger'}>
-                          {pos.side}
-                        </Badge>
-                      </td>
-                      <td className="font-mono" style={{ padding: '12px 24px' }}>{pos.quantity}</td>
-                      <td className="font-mono" style={{ padding: '12px 24px' }}>
-                        {formatCurrency(pos.entry_price, preferredCurrency)}
-                      </td>
-                      <td className="font-mono" style={{ padding: '12px 24px' }}>
-                        {formatCurrency(estCost, preferredCurrency)}
-                      </td>
-                      <td className="font-mono" style={{ fontSize: '13px', padding: '12px 24px' }}>
-                        {new Date(pos.entry_time).toLocaleString('en-IN', {
-                          day: '2-digit',
-                          month: 'short',
-                          hour: '2-digit',
-                          minute: '2-digit',
-                          hour12: true
-                        })}
-                      </td>
-                    </tr>
-                  )
-                })}
-              </tbody>
-            </table>
-          </div>
-        )}
-      </Card>
-
-      {/* Advanced Performance Stats */}
-      <Card style={{ padding: '24px' }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: '10px', marginBottom: '20px' }}>
-          <Sparkles size={18} style={{ color: 'var(--primary)' }} />
-          <h3 style={{ fontSize: '16px', fontWeight: 600 }}>Advanced Performance Metrics</h3>
-        </div>
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: '20px' }}>
-          <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', borderRight: '1px solid var(--border-color)', paddingRight: '16px' }}>
-            <span style={{ fontSize: '12px', color: 'var(--text-muted)' }}>AVERAGE WIN</span>
-            <span className="font-mono" style={{ fontSize: '18px', fontWeight: 700, color: 'var(--success)' }}>
-              {formatCurrency(metrics.avgWin, preferredCurrency)}
-            </span>
-          </div>
-          <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', borderRight: '1px solid var(--border-color)', paddingRight: '16px' }}>
-            <span style={{ fontSize: '12px', color: 'var(--text-muted)' }}>AVERAGE LOSS</span>
-            <span className="font-mono" style={{ fontSize: '18px', fontWeight: 700, color: 'var(--danger)' }}>
-              {formatCurrency(metrics.avgLoss, preferredCurrency)}
-            </span>
-          </div>
-          <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', borderRight: '1px solid var(--border-color)', paddingRight: '16px' }}>
-            <span style={{ fontSize: '12px', color: 'var(--text-muted)' }}>MAX WINNING TRADE</span>
-            <span className="font-mono" style={{ fontSize: '18px', fontWeight: 700, color: 'var(--success)' }}>
-              {formatCurrency(metrics.maxWin, preferredCurrency)}
-            </span>
-          </div>
-          <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
-            <span style={{ fontSize: '12px', color: 'var(--text-muted)' }}>MAX LOSING TRADE</span>
-            <span className="font-mono" style={{ fontSize: '18px', fontWeight: 700, color: 'var(--danger)' }}>
-              {formatCurrency(metrics.maxLoss, preferredCurrency)}
-            </span>
-          </div>
-        </div>
-      </Card>
     </div>
   )
 }
