@@ -1,5 +1,5 @@
 import { createClient } from './supabase/client'
-import { Screenshot } from '@/types/journal'
+import { Screenshot, Trade } from '@/types/journal'
 import imageCompression from 'browser-image-compression'
 
 export async function uploadScreenshot(
@@ -95,6 +95,38 @@ export async function getScreenshots(
       
     return {
       ...(screenshot as Screenshot),
+      publicUrl,
+    }
+  })
+}
+
+export async function getTradeScreenshotsTimeline(): Promise<(Screenshot & { publicUrl: string, trade: Trade })[]> {
+  const supabase = createClient()
+  
+  const { data, error } = await supabase
+    .from('screenshots')
+    .select('*, trade:trades(*)')
+    .not('trade_id', 'is', null)
+    
+  if (error) {
+    throw error
+  }
+  
+  // Type assertion since we know we joined with trades
+  const typedData = data as unknown as (Screenshot & { trade: Trade })[]
+  
+  // Sort descending by trade entry time
+  typedData.sort((a, b) => {
+    return new Date(b.trade.entry_time).getTime() - new Date(a.trade.entry_time).getTime()
+  })
+  
+  return typedData.map((screenshot) => {
+    const { data: { publicUrl } } = supabase.storage
+      .from('screenshots')
+      .getPublicUrl(screenshot.storage_path)
+      
+    return {
+      ...screenshot,
       publicUrl,
     }
   })

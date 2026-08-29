@@ -11,7 +11,8 @@ import {
   BookMarked,
   Database,
   Settings,
-  LogOut
+  LogOut,
+  Presentation
 } from 'lucide-react'
 import { createClient } from '@/utils/supabase/client'
 
@@ -28,6 +29,7 @@ export const Sidebar = () => {
     { name: 'Playbook', href: '/playbook', icon: BookMarked },
     { name: 'Sync & Import', href: '/import', icon: Database },
     { name: 'Settings', href: '/settings', icon: Settings },
+    { name: 'Presentation Deck', href: '/presentation-deck', icon: Presentation },
   ]
 
   const handleSignOut = async () => {
